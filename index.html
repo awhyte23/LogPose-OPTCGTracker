@@ -334,6 +334,32 @@
   }
   .qty-stepper .n{ font-family:'IBM Plex Mono'; font-size:18px; min-width:24px; text-align:center; }
 
+  /* ---------- Version list (add several printings at once) ---------- */
+  .ver-row{
+    display:flex; align-items:center; gap:11px;
+    background: var(--ink-panel); border:1px solid var(--ink-line);
+    border-radius: 10px; padding: 10px; margin-bottom: 9px;
+  }
+  .ver-row.picked{ border-color: var(--brass); background: var(--ink-panel-2); }
+  .ver-row img{ width:62px; height:87px; object-fit:cover; border-radius:6px; background:#0b1c21; flex:none; }
+  .ver-meta{ flex:1; min-width:0; }
+  .ver-name{ font-weight:600; font-size:14px; line-height:1.25; overflow-wrap:anywhere; }
+  .ver-sub{ font-size:11.5px; color:var(--paper-dim); margin-top:3px; line-height:1.35; }
+  .ver-price{ font-family:'IBM Plex Mono'; font-weight:600; font-size:14px; color:var(--brass-bright); margin-top:4px; }
+  .ver-owned{ font-size:11.5px; color:var(--seafoam); margin-top:3px; }
+  .ver-step{ display:flex; align-items:center; gap:4px; flex:none; }
+  .ver-step button{
+    width:40px; height:40px; padding:0; border-radius:50%; border:1px solid var(--ink-line);
+    background: var(--ink-deep); color:var(--paper); font-size:20px; font-weight:600;
+    touch-action: manipulation;
+  }
+  .ver-step input[type=number]{
+    width:38px; padding:8px 0; text-align:center; font-size:16px;
+    background:transparent; border-color:transparent; -moz-appearance:textfield; appearance:textfield;
+  }
+  .ver-step input::-webkit-inner-spin-button, .ver-step input::-webkit-outer-spin-button{ -webkit-appearance:none; margin:0; }
+  .ver-note{ font-size:12px; color:var(--paper-dim); line-height:1.45; margin:0 2px 14px; }
+
   .divider{ height:1px; background: var(--ink-line); margin: 16px 0; }
 
   .toast{
@@ -601,36 +627,65 @@
     for(const attemptUrl of attempts){
       try{
         const r = await fetch(attemptUrl, {headers:{'Accept':'application/json'}});
+        if(r.status === 404 && attemptUrl === url){
+          const nf = new Error("Not found"); nf.notFound = true; throw nf;
+        }
         if(!r.ok) throw new Error("HTTP "+r.status);
         return await r.json();
-      }catch(e){ lastErr = e; }
+      }catch(e){
+        if(e.notFound) throw e;
+        lastErr = e;
+      }
     }
     throw lastErr || new Error("All fetch attempts failed");
   }
 
+  // The same code can be printed in booster sets, starter decks AND promos, so
+  // check all three and return every version together.
   async function lookupByCode(rawCode){
     const code = rawCode.trim().toUpperCase().replace(/\s+/g,'');
     if(!code) throw new Error("empty code");
-    const attempts = [
-      {source:'sets',   url:`${API_BASE}/sets/card/${encodeURIComponent(code)}/`},
-      {source:'decks',  url:`${API_BASE}/decks/card/${encodeURIComponent(code)}/`},
-      {source:'promos', url:`${API_BASE}/promos/card/${encodeURIComponent(code)}/`},
-      {source:'don',    url:`${API_BASE}/don/card/${encodeURIComponent(code)}/`},
-    ];
-    let anySuccess = false;
-    for(const a of attempts){
+    const EXTRA_WAIT_MS = 6000; // once something is found, don't wait forever on the rest
+    const results = {};
+    const lookIn = async source => {
       try{
-        const data = await fetchJSON(a.url);
-        anySuccess = true;
-        if(Array.isArray(data) && data.length){
-          return {source:a.source, variants:data};
-        }
-        if(data && data.card_set_id){
-          return {source:a.source, variants:[data]};
-        }
-      }catch(e){ /* try next */ }
+        const data = await fetchJSON(`${API_BASE}/${source}/card/${encodeURIComponent(code)}/`);
+        const list = Array.isArray(data) ? data : (data && data.card_set_id ? [data] : []);
+        results[source] = {ok:true, list};
+      }catch(e){
+        results[source] = {ok: !!e.notFound, list:[]};
+      }
+    };
+    const sources = ['sets','decks','promos'];
+    await new Promise(resolve=>{
+      let left = sources.length;
+      sources.forEach(source => lookIn(source).then(()=>{
+        left--;
+        if(!left) resolve();
+        else if(results[source].list.length) setTimeout(resolve, EXTRA_WAIT_MS);
+      }));
+    });
+    const missed = sources.filter(source => !results[source] || !results[source].ok);
+    const collect = names => {
+      const seen = new Set();
+      const out = [];
+      names.forEach(source => ((results[source] && results[source].list) || []).forEach(v=>{
+        const id = [v.card_image_id||'', v.card_name||'', v.set_name||''].join('|');
+        if(seen.has(id)) return;
+        seen.add(id);
+        out.push(Object.assign({}, v, {__source: source}));
+      }));
+      return out;
+    };
+    let variants = collect(sources);
+    if(!variants.length){
+      await lookIn('don');
+      variants = collect(['don']);
     }
-    return anySuccess ? null : {networkError:true};
+    if(!variants.length){
+      return sources.concat('don').some(source => results[source] && results[source].ok) ? null : {networkError:true};
+    }
+    return {source: variants[0].__source, variants, missed};
   }
 
   function flattenIndexPayload(data){
@@ -775,25 +830,41 @@
       return;
     }
     const { source, variants } = payload;
-    const options = variants.map((v,i)=>{
-      const label = v.card_name;
-      return `<option value="${i}">${escapeHtml(label)} — ${fmt(v.market_price)}</option>`;
+    const many = variants.length > 1;
+    const missed = payload.missed || [];
+    // With several versions nothing is preselected; a single result starts at 1.
+    const picks = variants.map(()=> many ? 0 : 1);
+    const srcOf = v => v.__source || source;
+
+    const rows = variants.map((v,i)=>{
+      const owned = state.collection.filter(c => samePrinting(c, v, srcOf(v), variants));
+      const ownedText = owned.length
+        ? `You own ${owned.reduce((n,c)=>n+c.quantity,0)}: ` + owned.map(c=>`${c.quantity} × ${c.condition} (${c.language||'EN'})`).join(', ')
+        : '';
+      const name = escapeHtml(v.card_name||'Unknown');
+      return `<div class="ver-row" data-idx="${i}">
+        <img src="${escapeHtml(v.card_image||'')}" alt="" onerror="this.style.visibility='hidden'">
+        <div class="ver-meta">
+          <div class="ver-name">${name}</div>
+          <div class="ver-sub">${escapeHtml([v.card_set_id, bestSetLabel(v), v.rarity].filter(Boolean).join(' · '))}</div>
+          <div class="ver-price">${fmt(v.market_price)}</div>
+          ${ownedText ? `<div class="ver-owned">${escapeHtml(ownedText)}</div>` : ''}
+        </div>
+        <div class="ver-step">
+          <button type="button" data-step="-1" aria-label="One fewer ${name}">−</button>
+          <input type="number" inputmode="numeric" min="0" max="999" value="${picks[i]}" aria-label="Quantity of ${name}">
+          <button type="button" data-step="1" aria-label="One more ${name}">+</button>
+        </div>
+      </div>`;
     }).join('');
 
+    const missedLabels = missed.map(m => ({sets:'booster set', decks:'starter deck', promos:'promo'}[m]));
     box.innerHTML = `
       <div class="divider"></div>
-      <div class="detail-head" id="lrHead"></div>
-      <div id="ownershipNote"></div>
-      ${variants.length>1 ? `
-      <div class="field">
-        <label class="field-label">Printing</label>
-        <select id="variantSelect">${options}</select>
-      </div>` : ''}
+      ${many ? `<label class="field-label">${variants.length} versions found</label>` : ''}
+      ${rows}
+      ${missedLabels.length ? `<div class="ver-note">No answer for ${missedLabels.join(' or ')} versions. If yours isn't listed, look it up again or search by name.</div>` : ''}
       <div class="row2">
-        <div class="field">
-          <label class="field-label">Quantity</label>
-          <input type="number" id="addQty" value="1" min="1">
-        </div>
         <div class="field">
           <label class="field-label">Condition</label>
           <select id="addCondition">
@@ -804,70 +875,60 @@
             <option value="DMG">Damaged</option>
           </select>
         </div>
-      </div>
-      <div class="field">
-        <label class="field-label">Language / printing</label>
-        <select id="addLanguage">
-          <option value="EN">English</option>
-          <option value="JP">Japanese</option>
-        </select>
-        <div id="langPriceNote" style="display:none; font-size:11.5px; color:var(--paper-faint); margin-top:6px; line-height:1.4;">
-          Heads up: the price shown reflects the English market. This database doesn't separately track Japanese pricing, so treat this number as a rough reference for JP copies, not an exact one.
+        <div class="field">
+          <label class="field-label">Language</label>
+          <select id="addLanguage">
+            <option value="EN">English</option>
+            <option value="JP">Japanese</option>
+          </select>
         </div>
       </div>
-      <button class="btn btn-gold btn-block" id="confirmAddBtn">Add to collection</button>
+      ${many ? `<div class="ver-note">Condition and language apply to every card you add here.</div>` : ''}
+      <div id="langPriceNote" class="ver-note" style="display:none;">
+        Heads up: the price shown reflects the English market. This database doesn't separately track Japanese pricing, so treat this number as a rough reference for JP copies, not an exact one.
+      </div>
+      <button class="btn btn-gold btn-block" id="confirmAddBtn"></button>
     `;
 
-    let idx = 0;
-    function renderHead(){
-      const v = variants[idx];
-      $("#lrHead").innerHTML = `
-        <img src="${v.card_image||''}" alt="${escapeHtml(v.card_name||'')}" onerror="this.style.visibility='hidden'">
-        <div>
-          <h3>${escapeHtml(v.card_name||'Unknown')}</h3>
-          <div style="font-family:'IBM Plex Mono'; font-size:12.5px; color:var(--paper-faint);">${escapeHtml(v.card_set_id||'')} · ${escapeHtml(v.set_name||'')}</div>
-          <div class="tagrow">
-            ${v.rarity? `<span class="tag">${escapeHtml(v.rarity)}</span>`:''}
-            ${v.card_color? `<span class="tag">${escapeHtml(v.card_color)}</span>`:''}
-            ${v.card_type? `<span class="tag">${escapeHtml(v.card_type)}</span>`:''}
-          </div>
-          <div style="margin-top:8px; font-family:'IBM Plex Mono'; font-weight:600; color:var(--brass-bright); font-size:17px;">${fmt(v.market_price)}</div>
-        </div>`;
-      renderOwnershipNote(v);
+    const addBtn = $("#confirmAddBtn");
+    function updateAddButton(){
+      const count = picks.reduce((a,b)=>a+b,0);
+      const value = picks.reduce((sum,n,i)=> sum + n*(Number(variants[i].market_price)||0), 0);
+      addBtn.disabled = !count;
+      addBtn.textContent = count ? `Add ${count} card${count===1?'':'s'} · ${fmt(value)}` : 'Choose how many to add';
     }
+    $$(".ver-row", box).forEach(row=>{
+      const i = Number(row.getAttribute('data-idx'));
+      const input = $("input", row);
+      const setQty = (n, rewrite) => {
+        picks[i] = Math.min(999, Math.max(0, Math.floor(Number(n)||0)));
+        if(rewrite) input.value = picks[i];
+        row.classList.toggle('picked', picks[i] > 0);
+        updateAddButton();
+      };
+      $$("button", row).forEach(b => b.addEventListener('click', ()=> setQty(picks[i] + Number(b.getAttribute('data-step')), true)));
+      input.addEventListener('focus', ()=> input.select());
+      input.addEventListener('input', ()=> setQty(input.value, false));
+      input.addEventListener('blur', ()=> setQty(input.value, true));
+      setQty(picks[i], true);
+    });
 
-    function renderOwnershipNote(v){
-      const imgId = v.card_image_id || v.card_set_id;
-      const owned = state.collection.filter(c => (c.cardImageId || c.cardSetId) === imgId);
-      const note = $("#ownershipNote");
-      if(!owned.length){ note.innerHTML = ''; return; }
-      const totalQty = owned.reduce((s,c)=>s+c.quantity,0);
-      const breakdown = owned.map(c => `${c.quantity} × ${c.condition} (${c.language||'EN'})`).join(', ');
-      note.innerHTML = `<div style="background:var(--ink-deep); border:1px solid var(--brass); border-radius:8px; padding:10px 12px; margin:-4px 0 14px; font-size:12.5px; color:var(--paper-dim);">
-        You already own <strong style="color:var(--brass-bright);">${totalQty}</strong> of this exact printing — ${escapeHtml(breakdown)}.
-      </div>`;
-    }
-
-    renderHead();
-
-    const sel = $("#variantSelect");
-    if(sel){
-      sel.addEventListener('change', e => { idx = Number(e.target.value); renderHead(); });
-    }
     $("#addLanguage").addEventListener('change', e=>{
       $("#langPriceNote").style.display = e.target.value === 'JP' ? 'block' : 'none';
     });
 
-    $("#confirmAddBtn").addEventListener('click', async ()=>{
-      const v = variants[idx];
-      const qty = Math.max(1, parseInt($("#addQty").value||'1',10));
+    addBtn.addEventListener('click', async ()=>{
+      const items = variants
+        .map((v,i)=>({v, source: srcOf(v), qty: picks[i]}))
+        .filter(it => it.qty > 0);
+      if(!items.length) return;
+      addBtn.disabled = true; // guards against a double tap adding twice
       const condition = $("#addCondition").value;
       const language = $("#addLanguage").value;
-      await addToCollection(v, source, qty, condition, language);
-      toast(`Added ${qty} × ${v.card_name}`);
       box.innerHTML = '';
       $("#codeInput").value = '';
       $("#capturedBlock").style.display = 'none';
+      await addToCollection(items, condition, language, variants);
     });
   }
 
@@ -885,43 +946,81 @@
   }
 
   /* ======================= COLLECTION MUTATIONS ======================= */
-  async function addToCollection(v, source, qty, condition, language){
+  // True when a collection entry is this exact printing. The image ID alone isn't
+  // enough: some promos reuse the regular card's ID, so the source must agree, and
+  // the name too when several versions from one source share an ID.
+  function samePrinting(c, v, source, siblings){
+    if(c.cardSetId !== v.card_set_id) return false;
+    if((c.cardImageId || c.cardSetId) !== (v.card_image_id || v.card_set_id)) return false;
+    if(c.source && c.source !== source) return false;
+    const twins = (siblings||[]).filter(o => (o.__source||source) === source && o.card_image_id === v.card_image_id);
+    return twins.length < 2 || c.name === v.card_name;
+  }
+
+  // items: [{v, source, qty}] — adds them all, saves once, then syncs one by one.
+  async function addToCollection(items, condition, language, siblings){
     language = language || 'EN';
-    const key = `${v.card_set_id}__${v.card_image_id||''}__${condition}__${language}`;
-    let entry = state.collection.find(c => c.key === key);
     const today = todayStr();
-    if(entry){
-      entry.quantity += qty;
-      entry.lastUpdated = today;
-    } else {
-      entry = {
-        key,
-        cardSetId: v.card_set_id,
-        cardImageId: v.card_image_id || v.card_set_id,
-        source,
-        name: v.card_name,
-        setName: v.set_name,
-        setId: v.set_id,
-        rarity: v.rarity,
-        color: v.card_color,
-        type: v.card_type,
-        image: v.card_image,
-        quantity: qty,
-        condition,
-        language,
-        addedAt: today,
-        lastUpdated: today,
-        currentMarket: v.market_price,
-        currentInventory: v.inventory_price,
-        priceHistory: [{date: today, market: v.market_price, inventory: v.inventory_price}]
-      };
-      state.collection.push(entry);
-    }
+    const changed = [];
+    items.forEach(({v, source, qty})=>{
+      const baseKey = `${v.card_set_id}__${v.card_image_id||''}__${condition}__${language}`;
+      let entry = state.collection.find(c =>
+        (c.key === baseKey || c.key.startsWith(baseKey+'__')) && samePrinting(c, v, source, siblings));
+      if(entry){
+        entry.quantity += qty;
+        entry.lastUpdated = today;
+      } else {
+        // Keep keys unique when a different printing already uses this one.
+        const taken = k => state.collection.some(c => c.key === k);
+        let key = baseKey;
+        if(taken(key)) key = `${baseKey}__${source}`;
+        if(taken(key)) key = `${baseKey}__${source}__${v.card_name}`;
+        entry = {
+          key,
+          cardSetId: v.card_set_id,
+          cardImageId: v.card_image_id || v.card_set_id,
+          source,
+          name: v.card_name,
+          setName: v.set_name,
+          setId: v.set_id,
+          rarity: v.rarity,
+          color: v.card_color,
+          type: v.card_type,
+          image: v.card_image,
+          quantity: qty,
+          condition,
+          language,
+          addedAt: today,
+          lastUpdated: today,
+          currentMarket: v.market_price,
+          currentInventory: v.inventory_price,
+          priceHistory: [{date: today, market: v.market_price, inventory: v.inventory_price}]
+        };
+        state.collection.push(entry);
+      }
+      changed.push(entry);
+    });
     await saveCollection();
-    syncToSheet('upsert', entry);
     renderCollection();
     renderStats();
     renderHeaderTotal();
+
+    const count = items.reduce((n,it)=>n+it.qty,0);
+    const what = items.length === 1 ? `${count} × ${items[0].v.card_name}` : `${count} cards (${items.length} versions)`;
+    toast(`Added ${what}`);
+    if(!state.webhookUrl) return;
+
+    const failed = [];
+    for(const entry of changed){
+      const result = await syncToSheet('upsert', entry, true);
+      if(!result.ok) failed.push(entry.name);
+    }
+    if(failed.length){
+      setSyncStatus('error', 'Sheet sync: last push failed');
+      toast(`Saved here, but the sheet didn't get: ${failed.join(', ')}`, 8000);
+    } else {
+      toast(`Added ${what} and synced to your sheet`, 3000);
+    }
   }
 
   async function refreshCardPrice(entry){
@@ -995,6 +1094,7 @@
     return {
       key: entry.key,
       cardSetId: entry.cardSetId,
+      cardImageId: entry.cardImageId, // tells the sheet exactly which printing this is
       name: entry.name,
       setName: entry.setName,
       rarity: entry.rarity,
@@ -1017,7 +1117,7 @@
     $("#syncStatusText").textContent = text;
   }
 
-  async function syncToSheet(action, entry){
+  async function syncToSheet(action, entry, quiet){
     if(!state.webhookUrl) return {ok:false, error:'no webhook configured'};
     try{
       const params = action === 'delete'
@@ -1028,15 +1128,15 @@
       const result = await r.json().catch(()=>({ok:false, error:'Response was not valid JSON — check the deployment.'}));
       if(result.ok){
         setSyncStatus('on', 'Sheet sync: connected');
-        if(action !== 'delete'){ toast(`Synced to sheet row ${result.row}`, 3000); }
+        if(action !== 'delete' && !quiet){ toast(`Synced to sheet row ${result.row}`, 3000); }
       } else {
         setSyncStatus('error', 'Sheet sync: last push failed');
-        toast(`Sheet sync failed: ${result.error || 'unknown error'}`, 6000);
+        if(!quiet) toast(`Sheet sync failed: ${result.error || 'unknown error'}`, 6000);
       }
       return result;
     }catch(e){
       setSyncStatus('error', 'Sheet sync: last push failed');
-      toast(`Sheet sync failed: ${e.message || e}`, 6000);
+      if(!quiet) toast(`Sheet sync failed: ${e.message || e}`, 6000);
       return {ok:false, error:String(e)};
     }
   }
